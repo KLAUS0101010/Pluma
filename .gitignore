@@ -1,0 +1,8 @@
+token.txt
+*.db*
+__pycache__/
+admins.txt
+
+.env
+.env.*
+!.env.example
