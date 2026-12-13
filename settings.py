@@ -40,6 +40,15 @@ def config(root=Path(__file__).resolve().parent, env=None, full=False):
     path=root/(read(['DB_PATH']) or 'pluma.db')
     path.parent.mkdir(exist_ok=True,parents=True)
     if full:
+        links={}
+        for k in ('NEWS_URL','EVENTS_URL','CHAT_URL'):
+            val=read([k])
+            if val.startswith('@'):
+                val='https://t.me/'+val[1:]
+            if val and not val.startswith('https://t.me/'):
+                raise SystemExit('Проверь '+k)
+            links[k]=val
+        links['EVENTS_CHAT_ID']=read(['EVENTS_CHAT_ID'])
         return token,admins,path,(read(['PAYMENT_MODE']) or 'off',read(['XROCKET_API_KEY']),
-                                 read(['CASH_USER_IDS']),read(['PAY_ASSETS']) or 'USDT BTC ETH BNB SOL USDC GRAM')
+                                 read(['CASH_USER_IDS']),read(['PAY_ASSETS']) or 'USDT BTC ETH BNB SOL USDC GRAM',links)
     return token,admins,path

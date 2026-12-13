@@ -8,6 +8,8 @@ import urllib.request
 from decimal import Decimal, InvalidOperation
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS carry(uid INTEGER PRIMARY KEY, remainder INTEGER NOT NULL);
+
 CREATE TABLE IF NOT EXISTS cash_mode(mode TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS ledger(id INTEGER PRIMARY KEY, uid INTEGER, delta INTEGER NOT NULL,
  reason TEXT, ref TEXT UNIQUE, stamp TEXT DEFAULT CURRENT_TIMESTAMP);
@@ -18,6 +20,7 @@ CREATE TABLE IF NOT EXISTS payouts(id INTEGER PRIMARY KEY,uid INTEGER,cents INTE
  state TEXT DEFAULT 'waiting',manager INTEGER,receipt TEXT UNIQUE,stamp TEXT DEFAULT CURRENT_TIMESTAMP);
 CREATE TABLE IF NOT EXISTS rounds_cash(ref TEXT PRIMARY KEY,uid INTEGER,cents INTEGER,
  game INTEGER,choice INTEGER,n INTEGER,prize INTEGER,values_json TEXT,stamp TEXT DEFAULT CURRENT_TIMESTAMP);
+CREATE INDEX IF NOT EXISTS totals ON rounds_cash(uid);
 """
 
 def init(db,mode):
@@ -110,6 +113,15 @@ def reconcile(db,ref,obj):
         if state=='paid':
             db.execute("UPDATE bills SET state='paid',remote=? WHERE ref=?",(obj['id'],ref))
             post(db,row['uid'],row['cents'],'Пополнение','in:'+obj['id'])
+            parent=db.execute('SELECT parent FROM players WHERE id=?',(row['uid'],)).fetchone()
+            enabled=db.execute("SELECT val FROM prefs WHERE name='refs'").fetchone()
+            if parent and parent[0] and parent[0]!=row['uid'] and (not enabled or enabled[0]):
+                who=parent[0]
+                old=db.execute('SELECT remainder FROM carry WHERE uid=?',(who,)).fetchone()
+                reward,rem=divmod(row['cents']+(old[0] if old else 0),100)
+                db.execute('INSERT OR REPLACE INTO carry VALUES(?,?)',(who,rem))
+                if reward:
+                    post(db,who,reward,'Приглашение · 1%','ref:'+obj['id'])
             return row['uid'],row['cents']
         if state in ('expired','cancelled','canceled'):
             db.execute("UPDATE bills SET state='closed' WHERE ref=?",(ref,))
