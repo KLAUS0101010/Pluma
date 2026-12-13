@@ -49,10 +49,10 @@ class Wallet(unittest.TestCase):
     def test_reject(self):
         self.credit()
         self.act('cash:withdraw')
-        ask=self.act('1,50')
+        ask=self.act('2,50')
         self.confirm(ask)
         self.confirm(ask)
-        self.assertEqual(p.balance(self.db,2),425)
+        self.assertEqual(p.balance(self.db,2),325)
         self.act('cash:take:1',1)
         ask=self.act('cash:reject:1',1)
         self.confirm(ask,1)

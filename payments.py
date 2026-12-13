@@ -144,7 +144,7 @@ def poll(path,pay,notify):
             print('Проверка счёта:',type(exc).__name__)
 
 def reserve(db,uid,cents):
-    if cents<=0 or cents>balance(db,uid):
+    if cents<250 or cents>balance(db,uid):
         raise ValueError
     num=db.execute('INSERT INTO payouts(uid,cents) VALUES(?,?)',(uid,cents)).lastrowid
     post(db,uid,-cents,'Резерв №'+str(num),'out:'+str(num))
@@ -157,6 +157,9 @@ def decide(db,num,actor,op,receipt=None):
     if op=='take':
         return bool(db.execute("UPDATE payouts SET state='held',manager=? WHERE id=? AND state='waiting'",(actor,num)).rowcount)
     if op not in ('paid','refund') or row['state']!='held' or row['manager']!=actor:
+        return False
+    swap=db.execute('SELECT state FROM swaps WHERE num=?',(num,)).fetchone()
+    if swap and ((op=='paid' and swap[0]!='completed') or (op=='refund' and swap[0] not in ('ready','cancelled'))):
         return False
     if op=='paid':
         if not re.fullmatch('[A-Za-z0-9_-]{5,80}',receipt or ''):

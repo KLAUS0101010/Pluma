@@ -62,7 +62,7 @@ class Menu(unittest.TestCase):
                 self.assertIn(label,str(result))
                 self.assertTrue(any(judge(v) for v in range(1,maxval+1)))
                 self.assertIn(label,self.act(f'cash:bet:{g}:1:{j}')[0])
-        self.assertEqual(games.outcome(5,64),'7️⃣ 7️⃣ 7️⃣')
+        self.assertEqual(games.outcome(5,64),'7 7 7')
         self.assertEqual(games.multiplier(2.66,2),707)
     def test_reference(self):
         self.act('/start',9)

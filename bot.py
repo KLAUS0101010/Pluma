@@ -1,5 +1,5 @@
 """Pluma | личный игровой бот, Python 3.11+."""
-import payments, re, threading
+import payments, re, threading, exchange, reports
 import html
 import json
 import os
@@ -19,6 +19,8 @@ ROLES = {
 import urllib.parse
 from games import GAMES,options,outcome,multiplier,ORDER
 LINKS={}
+ROLES.update({f'g{i}':(0,e) for i,(e,_,_) in enumerate(GAMES)})
+ROLES.update({'news':(3,'📢'),'chat':(3,'💬'),'events':(0,'🎲'),'rocket':(2,'🚀')})
 ADMINS = set()
 PAY=None
 PLAYERS=set()
@@ -48,20 +50,22 @@ def load_icons():
             data = api('getStickerSet', name=pack)
         except ApiError as e:
             raise ApiError(f'{pack} · {e}') from None
-        items = [s for s in data['stickers'] if s.get('custom_emoji_id') and s.get('emoji')]
-        if not items:
-            raise ApiError('Нет эмодзи в '+pack)
+        items=[s for s in data['stickers'] if s.get('custom_emoji_id') and s.get('emoji') and (s.get('is_animated') or s.get('is_video'))]
         groups.append(items)
-        print(pack, len(items))
-    for role, (index, symbol) in ROLES.items():
-        items = groups[index]
-        item = next((s for s in items if s['emoji'].strip('️') == symbol.strip('️')),items[0])
-        ICONS[role] = (item['custom_emoji_id'],item['emoji'])
+        print(pack,'анимаций',len(items))
+    ICONS.clear()
+    for role,(idx,symbol) in ROLES.items():
+        items=groups[idx]
+        item=next((x for x in items if x['emoji'].strip('️')==symbol.strip('️')),None)
+        if item is None and items and not role[1:].isdigit():
+            item=items[0]
+        if item:
+            ICONS[role]=(item['custom_emoji_id'],item['emoji'])
 
 def icon(role):
     if role not in ICONS:
-        return ROLES[role][1]
-    num, emoji = ICONS[role]
+        return ''
+    num,emoji=ICONS[role]
     return f'<tg-emoji emoji-id="{num}">{html.escape(emoji)}</tg-emoji>'
 
 def btn(label, action=None, role=None, style=None):
@@ -80,7 +84,7 @@ def groups(items, n=2):
 def screen(title, body, rows, back='home', role='menu'):
     if back:
         rows.append([btn('Назад',back,'back')])
-    return f'{icon(role) if role in ROLES else role} <b>{title}</b>\n\n{body}', dict(inline_keyboard=rows)
+    return f'{icon(role)} <b>{title}</b>\n\n{body}', dict(inline_keyboard=rows)
 
 def database(path):
     db = sqlite3.connect(path)
@@ -115,11 +119,15 @@ def database(path):
     CREATE TABLE IF NOT EXISTS seen(id INTEGER PRIMARY KEY, stamp INTEGER);
     CREATE INDEX IF NOT EXISTS seen_time ON seen(stamp);
     """)
-    db.executescript(payments.SCHEMA)
+    db.executescript(payments.SCHEMA+exchange.SCHEMA)
     with db:
         if db.execute('PRAGMA user_version').fetchone()[0]<2:
             db.execute("UPDATE players SET nonce='',pending='',bonus=0")
             db.execute('PRAGMA user_version=2')
+    with db:
+        if db.execute('PRAGMA user_version').fetchone()[0]<3:
+            db.execute("UPDATE players SET nonce='',pending=''")
+            db.execute('PRAGMA user_version=3')
     return db
 
 def handle(db, uid, name, action, update, roll, callback=False,premium=False):
@@ -132,7 +140,7 @@ def handle(db, uid, name, action, update, roll, callback=False,premium=False):
             return
         sql('DELETE FROM seen WHERE stamp<?',(now-172800,))
         arg = action[7:] if action.startswith('/start ') else ''
-        switches={'open':'Доступ игроков','signup':'Регистрация','bonus':'Бонусы','refs':'Награды за приглашения'}
+        switches={'open':'Доступ игроков','signup':'Регистрация','deposits':'Пополнения','swap':'Обмен при выводе','bets':'Новые ставки','events':'Публикации','bonus':'Бонусы','refs':'Награды за приглашения'}
         switches.update({str(i):game[1] for i,game in enumerate(GAMES)})
         cfg={**dict.fromkeys(switches,1),'limit':10000}
         cfg.update(dict(sql('SELECT * FROM prefs')))
@@ -160,6 +168,8 @@ def handle(db, uid, name, action, update, roll, callback=False,premium=False):
         if uid not in ADMINS and sql('SELECT 1 FROM bans WHERE uid=?',(uid,)).fetchone():
             return screen('Доступ ограничен','Профиль заблокирован.',[],None,'warn')
         if callback:
+            if action.startswith(('admin:commit:','admin:grant:','cash:convert:')) and action!=p['nonce']:
+                return alert('Подтверждение устарело.')
             if action.startswith('cash:') and action.split(':')[1] in ('invoice','reserve','wager','paid','refund','voidok') and action!=p['nonce']:
                 return alert('Подтверждение устарело.')
             if action.split(':')[0] in ('go','yes','spin') and action!=p['nonce']:
@@ -167,9 +177,15 @@ def handle(db, uid, name, action, update, roll, callback=False,premium=False):
         else:
             commands = {'/cash':'cash','/admin':'admin','Баланс':'bank','Играть':'play','Меню':'home',
                         '/balance':'bank','/play':'play','/menu':'home','/start':'home'}
-            if p['pending'].startswith('cash:') and action not in commands and not action.startswith('/'):
-                if p['pending'].startswith('cash:reference:'):
-                    if not re.fullmatch('[A-Za-z0-9_-]{5,80}',action):
+            if uid in ADMINS and p['pending'].startswith('admin:credit:') and action not in commands and not action.startswith('/'):
+                try:
+                    value=payments.amount(action)
+                except ValueError:
+                    return alert('Введи сумму в USDT, например 2,50.','admin')
+                action=p['pending']+':'+str(value)
+            elif p['pending'].startswith('cash:') and action not in commands and not action.startswith('/'):
+                if p['pending'].startswith(('cash:reference:','cash:lookup:')):
+                    if not re.fullmatch('[A-Za-z0-9_-]{1,100}',action):
                         return alert('Проверь номер перевода.','cash:queue')
                     action=p['pending']+':'+action
                 else:
@@ -198,20 +214,31 @@ def handle(db, uid, name, action, update, roll, callback=False,premium=False):
         if page=='home':
             rows=[[btn('VIP-клуб','vip','vip'),btn('Профиль','profile','user')],
                   [btn('Бонус-спин','bonus','gift'),btn('Пригласить','invite','invite')]]
-            def link(k,label):
-                return dict(text=label,url=LINKS[k]) if LINKS.get(k) else btn(label,'missing')
-            rows.extend([[link('NEWS_URL','📢 Новости'),link('CHAT_URL','💬 Чат')],
-                         [link('EVENTS_URL','🎲 Игровые события')]])
+            def link(k,label,role):
+                button=btn(label,None if LINKS.get(k) else 'missing',role)
+                if LINKS.get(k):
+                    button['url']=LINKS[k]
+                return button
+            rows.extend([[link('NEWS_URL','Новости','news'),link('CHAT_URL','Чат','chat')],
+                         [link('EVENTS_URL','Игровые события','events')]])
             return screen('Pluma',f'Баланс  <b>{money(cash)} {unit}</b>',rows,None,'hi')
         if page=='missing':
             return alert('Ссылка пока не настроена.')
+        if page=='withdrawals':
+            lines=[]
+            for row in sql('SELECT p.*,s.asset,s.received,s.state phase FROM payouts p LEFT JOIN swaps s ON p.id=s.num WHERE p.uid=? ORDER BY p.id DESC LIMIT 12',(uid,)):
+                text=f"№{row['id']} · {money(row['cents'])} USDT · {row['state']}"
+                if row['asset']:
+                    text+=f" · {row['received'] or row['phase']} {row['asset']}"
+                lines.append(text)
+            return screen('Мои выводы','\n'.join(lines) or 'Нет заявок.',[],'profile')
         if page=='profile':
             deposits=sql("SELECT coalesce(sum(cents),0) FROM bills WHERE uid=? AND state='paid'",(uid,)).fetchone()[0]
             outs=sql("SELECT coalesce(sum(cents),0) FROM payouts WHERE uid=? AND state='paid'",(uid,)).fetchone()[0]
             reserved=sql("SELECT coalesce(sum(cents),0) FROM payouts WHERE uid=? AND state IN ('waiting','held')",(uid,)).fetchone()[0]
             body=(f"<code>{uid}</code> · с {p['joined'][:10]}\nБаланс  {money(cash)} {unit}\n"
                   f"Оборот  {money(turn)}\nРаундов  {total}\nПополнения  {money(deposits)}\nВыводы  {money(outs)}\nВ резерве  {money(reserved)}")
-            return screen(html.escape(name)+(' · VIP' if turn>=10000 else ''),body,[[btn('Операции','cash:log'),btn('Счета','cash:bills')]],role='user')
+            return screen(html.escape(name)+(' · VIP' if turn>=10000 else ''),body,[[btn('Операции','cash:log'),btn('Счета','cash:bills')],[btn('Мои выводы','withdrawals')]],role='user')
         if page=='vip':
             filled=min(10,turn//1000)
             status='VIP активен' if turn>=10000 else f'До VIP осталось {money(10000-turn)} USDT'
@@ -239,6 +266,7 @@ def handle(db, uid, name, action, update, roll, callback=False,premium=False):
                 return alert('Открой бонус заново.')
             v=roll('🎰')
             result=outcome(5,v)
+            sql('INSERT INTO spin_log(uid,result) VALUES(?,?)',(uid,v))
             sql('UPDATE players SET bonus=? WHERE id=?',(now+21600,uid))
             if v==64:
                 payments.post(db,uid,50,'Бонус 777','spin:'+action)
@@ -263,7 +291,7 @@ def handle(db, uid, name, action, update, roll, callback=False,premium=False):
                 return screen(title,text,rows or [],back,'money')
             def ask(label,prefix):
                 return view(label,[[btn('Подтвердить',arm(prefix),'ok')]])
-            if op in ('queue','item','take','reject','refund','proof','paid','reference','stuck','void','voidok'):
+            if op in ('swap','convert','refresh','locate','lookup','queue','item','take','reject','refund','proof','paid','reference','stuck','void','voidok'):
                 if uid not in ADMINS:
                     return alert('Доступ закрыт.')
                 if op=='queue':
@@ -292,13 +320,45 @@ def handle(db, uid, name, action, update, roll, callback=False,premium=False):
                 if not row or uid==row['uid']:
                     return alert('Нужен другой администратор.','cash:queue')
                 desc=f"№{num} · {money(row['cents'])} USDT\nПолучатель xRocket · Telegram ID <code>{row['uid']}</code>"
+                change=sql('SELECT * FROM swaps WHERE num=?',(num,)).fetchone()
+                if change:
+                    desc+=f"\nОбмен {change['state']} · {change['asset']}\nЗаказ <code>{change['client']}</code>"
+                    if change['state']=='completed':
+                        desc+=f"\nПеревести ровно <b>{change['received']} {change['asset']}</b> вместо USDT."
+                    else:
+                        desc+=f"\nПредварительно {change['estimate']} {change['asset']}"
+                if op in ('swap','convert','refresh','locate','lookup'):
+                    if not change or row['manager']!=uid or row['state']!='held':
+                        return alert('Заявка недоступна.','cash:queue')
+                    if op=='locate':
+                        wait(f'cash:lookup:{num}')
+                        return view('Введи ID обмена xRocket из выписки.',back=f'cash:item:{num}')
+                    if op in ('swap','convert') and not cfg['swap']:
+                        return alert('Обмен приостановлен.','cash:queue')
+                    if op=='swap':
+                        return ask(desc+'\nОбменять средства приложения по текущему курсу? Это реальная операция в live. Получателю средства переводятся отдельно.',f'cash:convert:{num}')
+                    result=exchange.process(db,PAY,num,uid,start=op=='convert',known=a[3] if op=='lookup' else None)
+                    return view(result,[[btn('Открыть заявку',f'cash:item:{num}')]],'cash:queue')
                 if op=='item':
                     rows=[]
                     if row['state']=='waiting':
                         rows=[[btn('Взять в работу',f'cash:take:{num}')]]
                     elif row['state']=='held' and row['manager']==uid:
+                        if change and change['state']!='completed':
+                            state=change['state']
+                            if state=='ready':
+                                rows.append([btn('Подготовить обмен',f'cash:swap:{num}')])
+                            if state in ('ready','cancelled'):
+                                rows.append([btn('Отказать и вернуть',f'cash:reject:{num}')])
+                            else:
+                                rows.append([btn('Проверить статус',f'cash:refresh:{num}')])
+                                if not change['remote']:
+                                    rows.append([btn('Сверить по ID обмена',f'cash:locate:{num}')])
+                            return view(desc+'\nНе переводи средства до завершения обмена.',rows,'cash:queue')
                         desc+='\nПереведи вручную один раз. Если статус перевода неизвестен, сначала проверь выписку.'
                         rows=[[btn('Записать перевод',f'cash:proof:{num}')],[btn('Отказать и вернуть',f'cash:reject:{num}')]]
+                        if change:
+                            rows=rows[:1]
                     else:
                         desc+=f"\nСтатус {row['state']} · администратор {row['manager']}"
                     return view(desc,rows,'cash:queue')
@@ -321,8 +381,12 @@ def handle(db, uid, name, action, update, roll, callback=False,premium=False):
                 return view('Статус сохранён.',back='cash:queue')
             if not allowed:
                 return alert('Денежный счёт недоступен для этого ID.')
+            if op in ('deposit','fund','invoice') and not cfg['deposits']:
+                return alert('Новые пополнения приостановлены.','cash')
+            if op in ('games','game','bet','wager') and not cfg['bets']:
+                return alert('Новые ставки приостановлены.')
             if op=='main':
-                return screen('Баланс',f'<b>{money(cash)} {unit}</b>',[[btn('↑ Пополнить','cash:deposit'),btn('↓ Вывести','cash:withdraw')]],role='money')
+                return screen('Баланс',f'<b>{money(cash)} {unit}</b>',[[btn('Пополнить','cash:deposit','money'),btn('Вывести','cash:withdraw','money')]],role='money')
             if op=='log':
                 lines=[f"{r['stamp'][5:16]} {r['reason']} {'+' if r['delta']>=0 else '-'}{money(abs(r['delta']))}" for r in sql('SELECT * FROM ledger WHERE uid=? ORDER BY id DESC LIMIT 15',(uid,))]
                 return view('\n'.join(lines) or 'Операций пока нет.')
@@ -330,7 +394,7 @@ def handle(db, uid, name, action, update, roll, callback=False,premium=False):
                 rows=[[dict(text=f"{money(r['cents'])} · {r['asset']}",url=r['link'])] for r in sql("SELECT * FROM bills WHERE uid=? AND state='new' AND link IS NOT NULL",(uid,))]
                 return view('Ожидают оплаты' if rows else 'Нет открытых счетов.',rows)
             if op=='deposit':
-                return screen('🚀 Пополнение · xRocket','Выбери валюту оплаты',groups([btn(c,'cash:fund:'+c) for c in ASSETS]),'cash','money')
+                return screen('Пополнение · xRocket','Выбери валюту оплаты',groups([btn(c,'cash:fund:'+c) for c in ASSETS]),'cash','money')
             if op in ('fund','withdraw','bet'):
                 if op=='bet':
                     g,n,j=map(int,a[2:5])
@@ -338,9 +402,20 @@ def handle(db, uid, name, action, update, roll, callback=False,premium=False):
                         return alert('Недоступный исход.')
                     wait(action)
                     label,k,_=options(g)[j]
-                    return screen(GAMES[g][1],f'{label} ×{multiplier(k,n)/100:g} · бросков {n}\nБаланс {money(cash)} {unit}\nВведи ставку до {money(min(cash,cfg["limit"]))} USDT.',[],f'cash:game:{g}:{n}',GAMES[g][0])
+                    factor=reports.odds(g,j,n,cfg.get(f'rtp{g}',0))
+                    return screen(GAMES[g][1],f'{label} ×{factor/100:g} · бросков {n}\nБаланс {money(cash)} {unit}\nВведи ставку до {money(min(cash,cfg["limit"]))} USDT.',[],f'cash:game:{g}:{n}',f'g{g}')
                 wait(action)
-                return view('Введи сумму в USDT до двух знаков после запятой.\n'+{'fund':'Счёт от 1 до 1000 USDT.','withdraw':'От 0.01 USDT на свой xRocket по Telegram ID.','bet':f'Ставка от 0.01 до {money(cfg["limit"])} USDT.'}[op])
+                return view('Введи сумму в USDT до двух знаков после запятой.\n'+{'fund':'Счёт от 1 до 1000 USDT.','withdraw':'Минимум 2,50 USDT. Далее выбери валюту получения.','bet':f'Ставка от 0.01 до {money(cfg["limit"])} USDT.'}[op])
+            if op=='quote':
+                cents,asset=int(a[2]),a[3]
+                if not cfg['swap'] or asset not in ASSETS or asset=='USDT' or not 250<=cents<=cash:
+                    return alert('Обмен недоступен.','cash')
+                try:
+                    quantity=exchange.estimate(PAY,asset,cents)
+                except (ValueError,TypeError,OSError,ArithmeticError,AttributeError):
+                    return alert('Нет оценки xRocket. Проверь доступность пары и минимальную сумму. Резерв не создан.','cash')
+                sql('INSERT OR REPLACE INTO swap_preview VALUES(?,?,?,?,?)',(uid,cents,asset,quantity,now))
+                return ask(f'Зарезервировать {money(cents)} USDT?\nОценка {quantity} {asset}. Итог по курсу xRocket в момент обмена администратором. Получатель Telegram ID {uid}.',f'cash:reserve:{cents}:{asset}')
             if op in ('sum','invoice','reserve','wager'):
                 cents=int(a[2])
                 if op=='sum':
@@ -355,12 +430,27 @@ def handle(db, uid, name, action, update, roll, callback=False,premium=False):
                     if not 1<=cents<=cash:
                         return alert('Проверь баланс и сумму.','cash')
                     if kind=='withdraw':
-                        return ask(f'Вывести {money(cents)} USDT на xRocket ID Telegram {uid}? Сумма будет зарезервирована.',f'cash:reserve:{cents}')
+                        if cents<250:
+                            return alert('Минимальный вывод 2,50 USDT.','cash')
+                        rows=[[btn('Подтвердить',arm(f'cash:reserve:{cents}:USDT'),'ok')]]
+                        if cfg['swap']:
+                            rows+=groups([btn(c,f'cash:quote:{cents}:{c}') for c in ASSETS if c!='USDT'],3)
+                        return view(f'Вывод {money(cents)} USDT · Telegram ID {uid}\nПодтверди для получения USDT или выбери монету для расчёта.',rows)
                     if kind!='bet':
                         return alert('Проверь сумму пополнения.','cash')
                 if op=='reserve':
+                    asset=a[3]
+                    if not 250<=cents<=cash:
+                        return alert('Проверь баланс. Минимальный вывод 2,50 USDT.','cash')
+                    if asset!='USDT':
+                        preview=sql('SELECT * FROM swap_preview WHERE uid=? AND cents=? AND asset=?',(uid,cents,asset)).fetchone()
+                        if not cfg['swap'] or asset not in ASSETS or not preview or now-preview['created']>60:
+                            return alert('Запроси новую оценку обмена.','cash')
                     num=payments.reserve(db,uid,cents)
-                    return view(f'Заявка №{num} · {money(cents)} USDT в резерве. Решение появится в истории.')
+                    if asset!='USDT':
+                        exchange.register(db,num,asset,preview['quantity'])
+                        sql('DELETE FROM swap_preview WHERE uid=?',(uid,))
+                    return view(f'Заявка №{num} · {money(cents)} USDT в резерве. Получение в {asset}. Решение появится в истории.')
                 if op=='invoice':
                     if sql("SELECT count(*) FROM bills WHERE state='new' AND uid=?",(uid,)).fetchone()[0]>=5:
                         return alert('Уже есть пять открытых счетов.','cash:bills')
@@ -387,11 +477,18 @@ def handle(db, uid, name, action, update, roll, callback=False,premium=False):
                 if not 0<=g<6 or not cfg[str(g)] or not 1<=n<=(3 if g==0 else 2) or j not in ORDER[g]:
                     return alert('Игра недоступна.','cash')
                 label,k,win=options(g)[j]
-                prize=cents*multiplier(k,n)//100
+                if not cfg['bets']:
+                    return alert('Ставки приостановлены.')
+                target=cfg.get(f'rtp{g}',0)
+                factor=reports.odds(g,j,n,target)
+                if op=='wager' and int(a[6])!=factor:
+                    return alert('Коэффициент изменился. Выбери исход заново. Деньги не списаны.','cash:games')
+                prize=cents*factor//100
                 if op=='sum':
-                    return ask(f'{GAMES[g][1]} · {label} · бросков {n}\nСтавка {money(cents)} USDT\nВсе совпали → {money(prize)} USDT со ставкой. Иначе потеря ставки.',f'cash:wager:{cents}:{g}:{n}:{j}')
+                    return ask(f'{GAMES[g][1]} · {label} · бросков {n}\nСтавка {money(cents)} USDT ×{factor/100:g}\nРасчётный RTP {reports.expected(g,j,n,target,cents):.2f}% при равновероятных исходах.\nВсе совпали → {money(prize)} USDT со ставкой. Иначе потеря ставки.',f'cash:wager:{cents}:{g}:{n}:{j}:{factor}')
                 ref=secrets.token_hex(10)
                 sql('INSERT INTO rounds_cash(ref,uid,cents,game,choice,n,prize) VALUES(?,?,?,?,?,?,?)',(ref,uid,cents,g,j,n,prize))
+                sql('INSERT INTO saved_odds VALUES(?,?,?)',(ref,factor,target))
                 payments.post(db,uid,-cents,'Ставка · '+GAMES[g][1],'bet:'+ref)
                 db.commit()
                 try:
@@ -405,23 +502,23 @@ def handle(db, uid, name, action, update, roll, callback=False,premium=False):
                     raise ValueError
                 payments.post(db,uid,paid,'Итог · '+GAMES[g][1],'result:'+ref)
                 actual=' / '.join(outcome(g,v) for v in values)
-                if LINKS.get('EVENTS_CHAT_ID') and PAY.mode=='live':
-                    sql('INSERT INTO announcements(body) VALUES(?)',(f'{GAMES[g][0]} {GAMES[g][1]} · {label}\n{actual}\n'+('Совпадение' if paid else 'Без совпадения'),))
+                if cfg['events'] and LINKS.get('EVENTS_CHAT_ID') and PAY.mode=='live':
+                    sql('INSERT INTO announcements(body) VALUES(?)',(f'{GAMES[g][1]} · {label}\n{actual}\n'+('Совпадение' if paid else 'Без совпадения'),))
                 return view(f"{label} · {actual}\nНачислено {money(paid)} USDT\nБаланс {money(payments.balance(db,uid))} USDT",[[btn('Сыграть ещё','cash:games')]])
             if op=='games':
-                rows=groups([btn(e+' '+name,f'cash:game:{i}:1') for i,(e,name,_) in enumerate(GAMES) if cfg[str(i)]])
+                rows=groups([btn(name,f'cash:game:{i}:1',f'g{i}') for i,(e,name,_) in enumerate(GAMES) if cfg[str(i)]])
                 return screen('Выбери игру',f'Баланс  {money(cash)} {unit}',rows,role='game')
             if op=='game':
                 g,n=map(int,a[2:4])
                 if not 0<=g<6 or not cfg[str(g)] or not 1<=n<=(3 if g==0 else 2):
                     return alert('Игра недоступна.')
-                tabs=[btn(e,f'cash:game:{i}:1',style='primary' if i==g else None) for i,(e,_,_) in enumerate(GAMES) if cfg[str(i)]]
+                tabs=[btn(str(i+1) if f'g{i}' in ICONS else GAMES[i][1][:3],f'cash:game:{i}:1',f'g{i}',style='primary' if i==g else None) for i,(e,_,_) in enumerate(GAMES) if cfg[str(i)]]
                 counts=[btn('1 бросок' if t==1 else f'{t} броска',f'cash:game:{g}:{t}',style='primary' if t==n else None) for t in range(1,4 if g==0 else 3)]
                 opts=options(g)
                 rows=[tabs,counts]
-                picks=[btn(f'{opts[i][0]} ×{multiplier(opts[i][1],n)/100:g}',f'cash:bet:{g}:{n}:{i}') for i in ORDER[g]]
+                picks=[btn(f"{opts[i][0]} ×{reports.odds(g,i,n,cfg.get('rtp'+str(g),0))/100:g}" ,f'cash:bet:{g}:{n}:{i}') for i in ORDER[g]]
                 rows+=groups(picks[:4],2)+groups(picks[4:],3 if g==0 else 1 if g in (3,5) else 2)
-                return screen(GAMES[g][1],'Выбери исход' if n==1 else 'Исход должен совпасть в каждом броске.',rows,'cash:games',GAMES[g][0])
+                return screen(GAMES[g][1],'Выбери исход' if n==1 else 'Исход должен совпасть в каждом броске.',rows,'cash:games',f'g{g}')
             return alert('Открой меню заново.')
         if page=='admin':
             if uid not in ADMINS:
@@ -434,9 +531,12 @@ def handle(db, uid, name, action, update, roll, callback=False,premium=False):
                 return screen('Управление',f'Игроков  {count} · заблокировано {banned}\nРаундов  {rounds}',[
                     [btn('Игроки','admin:list:0'),btn('Найти по ID','admin:find')],
                     [btn('Настройки','admin:settings'),btn('Отчёты','admin:report:1')],
-                    [btn('Блокировки','admin:blocked')],
+                    [btn('RTP и выплаты','admin:rtp:7'),btn('Финансы','admin:funds')],
+                    [btn('Диагностика','admin:infra'),btn('Блокировки','admin:blocked')],
                     [btn('Журнал действий','admin:log')],
                     [btn('Заявки на вывод','cash:queue','money')] if PAY else [btn('Меню','home')]])
+            if op in ('rtp','theory','factor','commit','funds','infra','coins','swaps','checks','credits','bonuses','invoices'):
+                return reports.panel(db,a,cfg,uid,arm,screen,btn,groups,PAY,LINKS,ICONS)
             def audit(note):
                 sql('INSERT INTO audit(actor,target,note) VALUES(?,?,?)',(uid,0,note))
             if op=='report':
@@ -500,9 +600,28 @@ def handle(db, uid, name, action, update, roll, callback=False,premium=False):
             blocked = bool(sql('SELECT 1 FROM bans WHERE uid=?',(target,)).fetchone())
             if op=='user':
                 rows=[[btn('История',f'admin:history:{target}'),btn('Приглашённые',f'admin:friends:{target}')]]
+                rows.append([btn('Пополнить баланс',f'admin:credit:{target}','money')])
                 if target not in ADMINS:
                     rows.append([btn('Разблокировать' if blocked else 'Заблокировать',f'admin:{"allow" if blocked else "ban"}:{target}')])
                 return screen(f'Игрок {target}',f"Баланс  {money(payments.balance(db,target))} USDT\nРегистрация  {person['joined'][:10]}\n"+('Заблокирован' if blocked else 'Активен'),rows,'admin')
+            if op in ('credit','grant'):
+                if not PAY:
+                    return alert('Выбери рабочую или тестовую базу перед начислением.',card)
+                if op=='credit' and len(a)==3:
+                    wait(action)
+                    return screen('Ручное начисление',f'ID {target} · {unit}\nВведи сумму от 0,01 до 999999,99.',[],card)
+                value=int(a[3])
+                if not 1<=value<=99999999:
+                    return alert('Проверь сумму.',card)
+                if op=='credit':
+                    return screen('Начислить средства?',f'ID {target} · {money(value)} {unit}\nБаланс после операции {money(payments.balance(db,target)+value)}. Средства доступны для вывода. Перевода из xRocket нет.',[[btn('Начислить',arm(f'admin:grant:{target}:{value}'),'ok')]],card)
+                if action!=p['nonce']:
+                    return alert('Подтверждение устарело.',card)
+                ref='credit:'+secrets.token_hex(14)
+                sql('INSERT INTO credits(ref,actor,target,cents,memo) VALUES(?,?,?,?,?)',(ref,uid,target,value,'Вручную'))
+                payments.post(db,target,value,'Ручное начисление',ref)
+                sql('INSERT INTO audit(actor,target,note) VALUES(?,?,?)',(uid,target,'Начисление '+money(value)+' USDT'))
+                return screen('Начислено',f'{money(value)} {unit} · ID {target}',[],card)
             if op=='history':
                 events=sql('SELECT reason,delta FROM ledger WHERE uid=? ORDER BY id DESC LIMIT 12',(target,))
                 return screen(f'Операции · {target}', '\n'.join(f"{r[0]}  {'+' if r[1]>=0 else '-'}{money(abs(r[1]))}" for r in events) or 'Нет операций.',[],card)
